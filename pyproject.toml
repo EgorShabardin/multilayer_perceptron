@@ -15,7 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 examples = ["pandas>=2.0", "matplotlib>=3.8"]
-leaf = ["Pillow>=10"]
+leaf = ["Pillow>=10", "matplotlib>=3.8"]
 dev = ["ruff"]
 
 [tool.setuptools]
