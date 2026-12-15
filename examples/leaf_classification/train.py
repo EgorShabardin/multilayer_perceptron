@@ -1,4 +1,5 @@
 import argparse
+import sys
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,12 +8,17 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 from PIL import Image, ImageEnhance, ImageOps
 
+if __package__:
+    from .project_io import PROJECT_ROOT, class_folders, dialogs
+else:
+    from project_io import PROJECT_ROOT, class_folders, dialogs
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from multilayer_perceptron import (
     Conv2DLayer, DenseNetworkLayer, FlattenLayer, MaxPooling2DLayer, PerceptronNetwork,
 )
 
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 AUGMENTATIONS = ("flip", "rotate", "translate", "crop", "brightness", "contrast")
 
 
@@ -22,14 +28,7 @@ def read_image(path: Path, size: int) -> Image.Image:
 
 
 def split_images(folder: Path, validation_fraction: float, rng: np.random.Generator):
-    classes = {}
-    for directory in sorted(folder.iterdir()):
-        if directory.is_dir():
-            paths = sorted(path for path in directory.rglob("*")
-                           if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS)
-            if paths:
-                classes[directory.name] = paths
-
+    classes = class_folders(folder)
     if len(classes) < 2:
         raise ValueError("Provide at least two class subdirectories containing images")
 
@@ -45,7 +44,8 @@ def split_images(folder: Path, validation_fraction: float, rng: np.random.Genera
 
 
 def augment(image: Image.Image, name: str, rng: np.random.Generator) -> Image.Image:
-    size = image.width
+    width, height = image.size
+    size = min(width, height)
     match name:
         case "flip":
             return ImageOps.mirror(image)
@@ -60,7 +60,7 @@ def augment(image: Image.Image, name: str, rng: np.random.Generator) -> Image.Im
                                    resample=Image.Resampling.BILINEAR, fillcolor=image.getpixel((0, 0)))
         case "crop":
             border = max(1, size // 12)
-            return image.crop((border, border, size - border, size - border)).resize(
+            return image.crop((border, border, width - border, height - border)).resize(
                 image.size, Image.Resampling.BILINEAR
             )
         case "brightness":
@@ -118,7 +118,25 @@ def main() -> None:
     parser.add_argument("--size", type=int, default=32)
     parser.add_argument("--validation-fraction", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    gui = len(sys.argv) == 1
+    if gui:
+        with dialogs() as (files, _, simple):
+            folder = files.askdirectory(title="Папка исходных изображений", initialdir=PROJECT_ROOT)
+            if not folder:
+                return
+            epochs = simple.askinteger("Обучение", "Число эпох", initialvalue=15, minvalue=1)
+            if epochs is None:
+                return
+            output = files.asksaveasfilename(
+                title="Куда сохранить модель", initialdir=PROJECT_ROOT / "models",
+                initialfile="leaves_model.zip", defaultextension=".zip",
+                filetypes=[("Архив ZIP", "*.zip")],
+            )
+            if not output:
+                return
+        args = parser.parse_args([folder, "--epochs", str(epochs), "--output", output])
+    else:
+        args = parser.parse_args()
     if not args.folder.is_dir():
         parser.error("folder must be an existing directory")
     if args.size < 10 or min(args.epochs, args.batch_size) < 1:
@@ -145,7 +163,17 @@ def main() -> None:
         archive_path.replace(args.output)
     print(f"Validation accuracy: {history['val_acc'][-1]:.2%}")
     print(f"Saved: {args.output}")
+    if gui:
+        with dialogs() as (_, messages, _):
+            messages.showinfo("Обучение завершено",
+                              f"Точность на проверочной выборке: {history['val_acc'][-1]:.2%}\n{args.output}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        if len(sys.argv) != 1:
+            raise
+        with dialogs() as (_, messages, _):
+            messages.showerror("Ошибка обучения", str(exc))
