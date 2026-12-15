@@ -123,3 +123,7 @@ multilayer_perceptron/
 ├── pyproject.toml
 └── requirements.txt
 ```
+
+## Convolutional network
+
+See [the leaf classification example](examples/leaf_classification/README.md) for training and prediction.

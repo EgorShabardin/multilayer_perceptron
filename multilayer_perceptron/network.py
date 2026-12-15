@@ -1,4 +1,5 @@
 import json
+from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Self
@@ -9,21 +10,21 @@ from rich import print as rich_print
 from rich.progress import track
 
 from .loss_function import AbstractLossFunction, TaskType, get_loss_function
-from .network_layer import DenseNetworkLayer
+from .network_layer import AbstractNetworkLayer, get_layer
 from .optimizers import AbstractOptimizer, get_optimizer
 
 
 class PerceptronNetwork:
-    """Multilayer perceptron: a chain of dense layers with a loss and an optimizer."""
+    """Multilayer perceptron: a chain of dense or convolutional layers with a loss and an optimizer."""
 
-    def __init__(self, network_layers: list[DenseNetworkLayer], loss_name: str,
+    def __init__(self, network_layers: Sequence[AbstractNetworkLayer], loss_name: str,
                  optimizer_name: str, *, seed: int | None = None,
                  loss_parameters: dict[str, Any] | None = None,
                  optimizer_parameters: dict[str, Any] | None = None) -> None:
         """Initializes the network.
 
         Args:
-            network_layers (list[DenseNetworkLayer]): Layers in forward order.
+            network_layers (Sequence[AbstractNetworkLayer]): Layers in forward order.
             loss_name (str): Registered loss name.
             optimizer_name (str): Registered optimizer name.
             seed (int | None): Seed for shuffling the training data.
@@ -37,12 +38,12 @@ class PerceptronNetwork:
         if not network_layers:
             raise ValueError("network_layers must not be empty")
         for index, (previous, current) in enumerate(pairwise(network_layers)):
-            out_features = previous.config["out_features"]
-            in_features = current.config["in_features"]
-            if out_features != in_features:
-                raise ValueError(f"Layer {index} outputs {out_features} features, "
-                                 f"but layer {index + 1} expects {in_features}")
-        self._network_layers: list[DenseNetworkLayer] = list(network_layers)
+            if previous.output_shape != current.input_shape:
+                raise ValueError(f"Layer {index} outputs shape {previous.output_shape}, "
+                                 f"but layer {index + 1} expects {current.input_shape}")
+        if len(network_layers[-1].output_shape) != 1:
+            raise ValueError("The last layer must return a feature vector for each sample")
+        self._network_layers: list[AbstractNetworkLayer] = list(network_layers)
         self._loss_name: str = loss_name
         self._optimizer_name: str = optimizer_name
         self._seed: int | None = seed
@@ -57,7 +58,7 @@ class PerceptronNetwork:
         """Computes the network output.
 
         Args:
-            input_matrix (NDArray[np.float64]): Input of shape (batch, in_features).
+            input_matrix (NDArray[np.float64]): Input with shape (batch, *first_layer.input_shape).
 
         Returns:
             NDArray[np.float64]: Output of the last layer, shape (batch, out_features).
@@ -78,7 +79,7 @@ class PerceptronNetwork:
         must be one-hot.
 
         Args:
-            input_matrix (NDArray[np.float64]): Input of shape (batch, in_features).
+            input_matrix (NDArray[np.float64]): Input with shape (batch, *first_layer.input_shape).
             target (NDArray[np.float64]): Targets of shape (batch, out_features).
             threshold (float): Probability threshold for binary classification,
                 in the open interval (0, 1).
@@ -115,7 +116,7 @@ class PerceptronNetwork:
         """Trains the network with mini-batch gradient descent.
 
         Args:
-            input_matrix (NDArray[np.float64]): Input of shape (n_samples, in_features).
+            input_matrix (NDArray[np.float64]): Input of shape (n_samples, *first_layer.input_shape).
             target (NDArray[np.float64]): Targets of shape (n_samples, out_features).
             epochs (int): Number of passes over the training data.
             batch_size (int | None): Samples per update.
@@ -155,7 +156,7 @@ class PerceptronNetwork:
             for start in range(0, len(input_matrix), batch_size):
                 batch: NDArray[np.int64] = order[start : start + batch_size]
                 self._train_step(input_matrix[batch], target[batch])
-            loss, acc = self.evaluate(input_matrix, target)
+            loss, acc = self._evaluate_batches(input_matrix, target, batch_size)
             history["loss"].append(loss)
             message: str = f"[bold blue]Epoch {epoch + 1}/{epochs}[/bold blue] - loss: {loss:.4f}"
 
@@ -163,7 +164,7 @@ class PerceptronNetwork:
                 history["acc"].append(acc)
                 message += f" - acc: {acc:.4f}"
             if validation is not None:
-                val_loss, val_acc = self.evaluate(*validation)
+                val_loss, val_acc = self._evaluate_batches(*validation, batch_size)
                 history["val_loss"].append(val_loss)
                 message += f" - val_loss: {val_loss:.4f}"
                 if val_acc is not None:
@@ -172,6 +173,22 @@ class PerceptronNetwork:
             
             rich_print(message)
         return history
+
+    def _evaluate_batches(self, input_matrix: NDArray[np.float64], target: NDArray[np.float64],
+                          batch_size: int) -> tuple[float, float | None]:
+        if not len(input_matrix) or len(input_matrix) != len(target):
+            raise ValueError("Input and target must have the same nonzero number of samples")
+        total_loss, total_correct = 0.0, 0.0
+        is_classification = self._loss_function.task_type is not TaskType.REGRESSION
+        for start in range(0, len(input_matrix), batch_size):
+            inputs = input_matrix[start:start + batch_size]
+            targets = target[start:start + batch_size]
+            loss, accuracy = self.evaluate(inputs, targets)
+            total_loss += loss * len(inputs)
+            if accuracy is not None:
+                total_correct += accuracy * len(inputs)
+        size = len(input_matrix)
+        return total_loss / size, total_correct / size if is_classification else None
 
     def _train_step(self, input_matrix: NDArray[np.float64], target: NDArray[np.float64]) -> None:
         """Runs forward and backward passes on one batch and updates parameters."""
@@ -194,7 +211,10 @@ class PerceptronNetwork:
         """
         path = Path(path).with_suffix(".npz")
         network_config: dict[str, Any] = {
-            "layers": [layer.config for layer in self._network_layers],
+            "layers": [
+                {"type": layer.layer_type, "config": layer.config}
+                for layer in self._network_layers
+            ],
             "loss_name": self._loss_name,
             "optimizer_name": self._optimizer_name,
             "seed": self._seed,
@@ -225,9 +245,12 @@ class PerceptronNetwork:
         path = Path(path).with_suffix(".npz")
         with np.load(path, allow_pickle=False) as data:
             config = json.loads(str(data["config"].item()))
-            layers: list[DenseNetworkLayer] = []
+            layers: list[AbstractNetworkLayer] = []
             for index, layer_config in enumerate(config["layers"]):
-                layer = DenseNetworkLayer(**layer_config)
+                if "type" in layer_config:
+                    layer = get_layer(layer_config["type"], **layer_config["config"])
+                else:
+                    layer = get_layer("dense", **layer_config)
                 layer.set_parameters({name: data[f"layer{index}_{name}"] for name in layer.parameters})
                 layers.append(layer)
             extra = {key.removeprefix("extra_"): data[key] for key in data.files if key.startswith("extra_")}
